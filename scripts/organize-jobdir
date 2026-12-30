@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# organize-jobdir — keep only .out files at the top of an ORCA job dir; sort the rest
+# into inp/ gbw/ slurm/ aux/.
+#
+# Run it AFTER the jobs in that dir have finished. A job that is
+# still pending reads <job>.inp/.xyz/.gbw from its submit dir when it starts, so don't run
+# this on a dir with queued jobs. The one guard it has: files of a job that still has
+# .slurm.running.* logs are left alone.
+#
+# usage: organize-jobdir [-n] [-r] [DIR ...]     (default DIR = .)
+#   -n  dry run: print what would happen, change nothing
+#   -r  also descend into child job dirs
+#
+# Needs bash and GNU coreutils/findutils (Linux). If the cluster is mounted locally, set HPC_MOUNT
+# to the mount point (default ~/hpc) so cluster paths in %moinp lines can be matched to local files.
+# A .gbw that some .inp still names in %moinp is not moved. If an identical copy of a file is already
+# in the subfolder, the extra copy is deleted; that is the only thing the move log can't undo.
+#
+# Every move is appended to DIR/.organize-moves.tsv (time, from, to). To undo one dir:
+#   tac .organize-moves.tsv | while IFS=$'\t' read -r t from to; do mv -n "$to" "$from"; done
+set -uo pipefail
+
+# Suffix → subdir. First match wins, so longer suffixes come first. .out is not listed: it
+# stays at the top. Files matching nothing are left in place and reported.
+RULES=(
+  ".slurm.out:slurm" ".slurm.err:slurm" ".sbatch:slurm"
+  ".xyz.bak:inp" ".inp:inp" ".xyz:inp"
+  ".gbw:gbw"
+  ".txt:aux" ".nbo:aux"
+)
+SORT_DIRS=(inp gbw slurm aux)
+MOUNT=${HPC_MOUNT:-$HOME/hpc}   # local mount point of the cluster home, if there is one
+
+DRY=0 RECURSE=0
+ARGS=()
+for a in "$@"; do
+  case $a in
+    -n|--dry-run) DRY=1 ;;
+    -r|--recursive) RECURSE=1 ;;
+    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) echo "unknown option: $a" >&2; exit 2 ;;
+    *) ARGS+=("$a") ;;
+  esac
+done
+[[ ${#ARGS[@]} -eq 0 ]] && ARGS=(.)
+
+ROOTS=()
+for a in "${ARGS[@]}"; do
+  # a dead sshfs mount fails stat with "Transport endpoint is not connected"
+  stat -t -- "$a" >/dev/null 2>&1 || { echo "can't read $a (if it is on a network mount, is the mount alive?)" >&2; exit 2; }
+  [[ -d $a ]] || { echo "not a directory: $a" >&2; exit 2; }
+  ROOTS+=("$(realpath "$a")")
+done
+
+# Dirs to work on: each root, plus child job dirs with -r (not descending into the sort dirs).
+DIRS=()
+prune=()
+for s in "${SORT_DIRS[@]}"; do prune+=(-name "$s" -o); done
+for r in "${ROOTS[@]}"; do
+  DIRS+=("$r")
+  (( RECURSE )) || continue
+  while IFS= read -r -d '' d; do DIRS+=("$d"); done < <(
+    find "$r" -mindepth 1 -type d \( "${prune[@]}" -name '.*' \) -prune -o -type d -print0 | sort -z)
+done
+
+# %moinp lines from every .inp under the parent of each root, read once (grep over sshfs is
+# slow). Inputs hold cluster paths (/home/<user>/...), so a .gbw is matched by its
+# path relative to the mount, which is the same on both sides.
+MOUNT_REAL=$(realpath -m "$MOUNT")
+SEARCH=()
+for r in "${ROOTS[@]}"; do SEARCH+=("$(dirname "$r")"); done
+MOINP=$(grep -rHi --include='*.inp' 'moinp' "${SEARCH[@]}" 2>/dev/null)
+
+classify() {   # prints the subdir for a filename, "." for "stays at top", "" for unsorted
+  local name=$1 rule
+  for rule in "${RULES[@]}"; do
+    [[ $name == *"${rule%%:*}" ]] && { echo "${rule##*:}"; return; }
+  done
+  [[ $name == *.out && $name != *.slurm.running.out ]] && echo "."
+}
+
+still_running() {   # still_running <dir> <filename>: its job has .slurm.running.* logs
+  local log job
+  for log in "$1"/*.slurm.running.out "$1"/*.slurm.running.err; do
+    [[ -e $log ]] || continue
+    job=${log##*/}; job=${job%.slurm.running.*}
+    [[ $2 == "$job".* ]] && return 0
+  done
+  return 1
+}
+
+n_moved=0 n_skipped=0
+place() {      # place <file> <job root> — move one file to where it belongs under root
+  local f=$1 root=$2 src name sub dest rel users
+  src=$(dirname "$f"); name=${f##*/}
+  [[ $name == .* ]] && return          # dotfiles, incl. our own move log
+  if [[ $name == *.slurm.running.* ]]; then
+    [[ $name == *.out ]] && say "skip   ${f#$root/}*  (job still running — or it died without cleanup; check its .out)"
+    return
+  fi
+  sub=$(classify "$name")
+  [[ -z $sub ]] && { [[ $src == "$root" ]] && UNSORTED+=("$name"); return; }
+  if [[ $sub == "." ]]; then dest=$root; else dest=$root/$sub; fi
+  [[ $dest == "$src" ]] && return
+
+  if [[ $name != *.sbatch ]] && still_running "$src" "$name"; then
+    ((n_skipped++)); return
+  fi
+  if [[ $name == *.gbw ]]; then
+    rel=${f#"$MOUNT_REAL"/}
+    # full paths match on $rel; a bare "job.gbw" only counts for inputs next to it (or in inp/)
+    users=$({ grep -F -- "$rel" <<<"$MOINP"
+              grep -F -e "\"$name\"" -e "\"./$name\"" <<<"$MOINP" |
+                while IFS= read -r hit; do
+                  case ${hit%%:*} in "$src"/*/*) [[ ${hit%%:*} == "$src/inp/"* ]] && echo "$hit" ;;
+                                     "$src"/*) echo "$hit" ;; esac
+                done
+            } | cut -d: -f1 | sort -u | sed "s|^$root/||" | paste -sd' ')
+    if [[ -n $users ]]; then
+      say "skip   ${f#$root/}  (%moinp in: $users — point it at $(label "$dest" "$root") first)"
+      ((n_skipped++)); return
+    fi
+  fi
+  if [[ -e $dest/$name ]]; then
+    if cmp -s "$f" "$dest/$name"; then
+      say "dedup  ${f#$root/}  (identical copy already in $(label "$dest" "$root"); removing this one)"
+      (( DRY )) || rm -- "$f"
+    else
+      say "skip   ${f#$root/}  (a different $name is already in $(label "$dest" "$root") — sort by hand)"
+      ((n_skipped++))
+    fi
+    return
+  fi
+  say "move   ${f#$root/}  →  $(label "$dest" "$root")"
+  (( DRY )) && return
+  mkdir -p "$dest" && mv -n -- "$f" "$dest/" &&
+    printf '%s\t%s\t%s\n' "$(date -Is)" "$f" "$dest/$name" >>"$root/.organize-moves.tsv" &&
+    ((n_moved++))
+}
+
+say() {       # print the dir header once, before its first line
+  [[ -n $HEADER ]] && { echo "$HEADER"; HEADER=""; }
+  echo "  $*"
+}
+label() { local l=${1#"$2"}; l=${l#/}; echo "${l:-.}/"; }
+
+for d in "${DIRS[@]}"; do
+  UNSORTED=()
+  HEADER="$(realpath --relative-to=. "$d")/"
+  while IFS= read -r -d '' f; do place "$f" "$d"; done < <(find "$d" -maxdepth 1 -type f -print0 | sort -z)
+  # strays from a resubmit run inside inp/ (.out, .gbw, slurm files land there)
+  if [[ -d $d/inp ]]; then
+    while IFS= read -r -d '' f; do place "$f" "$d"; done < <(find "$d/inp" -maxdepth 1 -type f -print0 | sort -z)
+  fi
+  [[ ${#UNSORTED[@]} -gt 0 ]] && say "left   ${UNSORTED[*]}  (no rule for these)"
+done
+if (( DRY )); then echo "(dry run — nothing changed)"; else echo "moved $n_moved, skipped $n_skipped"; fi

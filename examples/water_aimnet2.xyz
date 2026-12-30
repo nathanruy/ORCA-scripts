@@ -1,0 +1,5 @@
+3
+Properties=species:S:1:charge:R:1:pos:R:3:forces:R:3 energy=-1.0 note="SYNTHETIC EXAMPLE"
+O -0.60 0.000  0.000  0.117 0.0 0.0 0.0
+H  0.30 0.000  0.757 -0.471 0.0 0.0 0.0
+H  0.30 0.000 -0.757 -0.471 0.0 0.0 0.0

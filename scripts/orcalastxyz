@@ -1,0 +1,17 @@
+#!/bin/bash
+# Print the LAST "CARTESIAN COORDINATES (ANGSTROEM)" block of an ORCA .out as xyz.
+# Usage: orcalastxyz job.out > job_last.xyz
+[ -r "$1" ] || { echo "usage: orcalastxyz <file.out>" >&2; exit 1; }
+awk -v src="$1" '
+  /CARTESIAN COORDINATES \(ANGSTROEM\)/ { start = NR + 2 }
+  { line[NR] = $0 }
+  END {
+    if (!start) { print "no coordinate block found in " src > "/dev/stderr"; exit 1 }
+    for (i = start; i <= NR; i++) {
+      if (line[i] !~ /^[[:space:]]*[A-Za-z]{1,3}([[:space:]]+-?[0-9.]+){3}[[:space:]]*$/) break
+      atom[++n] = line[i]
+    }
+    print n
+    print "last geometry from " src
+    for (i = 1; i <= n; i++) print atom[i]
+  }' "$1"
